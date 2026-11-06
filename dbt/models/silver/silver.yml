@@ -1,0 +1,61 @@
+models:
+  - name: orders
+    description: One row per purchase order, keyed by the publisher's numeric id.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: order_code
+        description: >
+          Visible order code. Not unique, a few unrelated orders share one, and a
+          couple of old framework-agreement orders were published without it.
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
+      - name: order_type
+        description: >
+          Publisher's abbreviation: AG Compra Ágil, SE "sin emisión automática",
+          CM Convenio Marco, TD from a Trato Directo record, MC Microcompra,
+          CC Compra Coordinada, CT from a purchase by quotation, CB Tienda Cenabast.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [AG, SE, CM, MC, TD, CC, CT, CB]
+      - name: status
+        data_tests: [not_null]
+      - name: sent_date
+        data_tests: [not_null]
+      - name: currency
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [CLP, USD, CLF, UTM, EUR]
+      - name: total_amount_clp
+        description: Order total converted to pesos by the publisher.
+        data_tests:
+          - not_null
+          - non_negative:
+              config:
+                severity: warn
+      - name: buyer_unit_code
+        data_tests: [not_null]
+
+  - name: order_lines
+    description: One row per order line, exact duplicates removed.
+    columns:
+      - name: line_id
+        data_tests: [unique, not_null]
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('orders')
+                field: order_id
+      - name: line_net_amount
+        data_tests:
+          - non_negative:
+              config:
+                severity: warn

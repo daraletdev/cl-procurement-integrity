@@ -1,0 +1,15 @@
+seeds:
+  - name: utm_monthly
+    description: >
+      Unidad Tributaria Mensual in pesos, one row per month. Written by
+      `cpi fetch-utm`; `source_url` and `retrieved_at` record where each value came from.
+    config:
+      column_types:
+        month: date
+        utm_clp: integer
+        retrieved_at: date
+    columns:
+      - name: month
+        data_tests: [unique, not_null]
+      - name: utm_clp
+        data_tests: [not_null]

@@ -1,0 +1,34 @@
+models:
+  - name: fct_purchase_orders
+    description: >
+      Purchase fact at order grain, with amounts in pesos and in UTM of the month
+      the order was sent.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: utm_clp
+        description: UTM of the month the order was sent.
+        data_tests: [not_null]
+      - name: total_amount_utm
+        data_tests: [not_null]
+      - name: buyer_unit_code
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_buyer_units')
+                field: buyer_unit_code
+
+  - name: dim_buyer_units
+    description: One row per purchasing unit.
+    columns:
+      - name: buyer_unit_code
+        data_tests: [unique, not_null]
+
+  - name: dim_suppliers
+    description: One row per supplier code.
+    columns:
+      - name: supplier_code
+        data_tests: [unique, not_null]
+
+  - name: agg_buyer_unit_month
+    description: Orders and amounts per purchasing unit, month sent and order type.

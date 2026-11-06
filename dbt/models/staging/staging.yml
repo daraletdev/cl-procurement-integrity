@@ -1,0 +1,5 @@
+models:
+  - name: stg_oc_bulk__lines
+    description: >
+      Monthly purchase-order bulk files from ChileCompra, one row per published
+      order line, renamed and typed. Reads every bronze partition.

@@ -1,0 +1,31 @@
+name: cl_procurement_integrity
+version: "0.1.0"
+profile: cl_procurement_integrity
+
+model-paths: [models]
+seed-paths: [seeds]
+test-paths: [tests]
+macro-paths: [macros]
+target-path: target
+clean-targets: [target]
+
+models:
+  cl_procurement_integrity:
+    staging:
+      +schema: staging
+      +materialized: view
+    silver:
+      +schema: silver
+      +materialized: external
+      +options: {compression: zstd}
+    gold:
+      +schema: gold
+      +materialized: external
+      +options: {compression: zstd}
+    compra_agil:
+      +materialized: external
+      +options: {compression: zstd}
+
+seeds:
+  cl_procurement_integrity:
+    +schema: reference
