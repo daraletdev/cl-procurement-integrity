@@ -40,3 +40,15 @@ docs/reporte_fraccionamiento_final.md
 .pyre_configuration
 .vscode/
 **/.DS_Store
+
+# Tooling caches
+.ruff_cache/
+.mypy_cache/
+
+# Local analytical stores and dbt artifacts
+*.duckdb
+*.duckdb.wal
+target/
+dbt_packages/
+logs/
+.user.yml
