@@ -1,0 +1,55 @@
+id: fragmentacion_compra_agil_proveedor
+version: 2
+vigente_desde: 2024-12-12
+vigente_hasta: null
+umbral_utm: 100
+norma:
+  - "Ley 19.886, art. 7 inc. 2"
+  - "DS 661 de 2024 (Hacienda), art. 16"
+  - "Ley 18.575, art. 62 N°7 (probidad: omitir o eludir la licitación pública cuando procede)"
+norma_verificada: true
+descripcion: >
+  Órdenes de Compra Ágil de una misma unidad de compra al mismo proveedor, de cualquier
+  producto, cercanas en el tiempo, ninguna sobre el tope de Compra Ágil y cuya suma lo
+  supera. Amplía la regla fragmentacion_compra_agil, que exige el mismo producto
+  principal, siguiendo el criterio con que el Observatorio ChileCompra cataloga casos
+  (compras al mismo proveedor de productos distintos el mismo día o en días cercanos) y
+  la Directiva 35/2025 (requerimientos de un mismo rubro). El monto es el total con
+  impuestos, convertido con la UTM del mes de envío. Es un patrón compatible con
+  fragmentación, más amplio y con más falsos positivos que la regla principal: comprar
+  varias cosas a un mismo proveedor en una semana es frecuente y legítimo.
+parametros:
+  tipo_orden: AG
+  agrupar_por: [buyer_unit_code, supplier_code]
+  ventana_dias: 7
+  min_ordenes: 2
+  estados_excluidos: ["Cancelacion solicitada"]
+senales:
+  exceso_sobre_umbral:
+    peso: 0.25
+    descripcion: Cuánto supera la suma al tope; llega a 1 cuando la suma es 5 veces el tope.
+  ordenes_mismo_dia:
+    peso: 0.25
+    descripcion: Proporción de órdenes enviadas el mismo día que otra orden del caso.
+  cercania_al_tope:
+    peso: 0.25
+    descripcion: Proporción de órdenes cuyo monto es al menos el 90 % del tope.
+  montos_identicos:
+    peso: 0.15
+    descripcion: Proporción de órdenes con el mismo monto que otra orden del caso.
+  cantidad_ordenes:
+    peso: 0.10
+    descripcion: Número de órdenes; llega a 1 con 10 órdenes.
+atenuantes:
+  - id: programacion_por_etapas
+    descripcion: Programación de la compra por etapas, fundada en el expediente.
+    evaluacion: manual
+  - id: entregas_parciales
+    descripcion: Entregas parciales previstas en las bases o en la cotización.
+    evaluacion: manual
+  - id: contingencia_acreditada
+    descripcion: Contingencia acreditada que explica compras sucesivas.
+    evaluacion: manual
+  - id: proveedor_unico
+    descripcion: Producto de proveedor único o compra por paciente, donde no había alternativa de agregación.
+    evaluacion: manual
