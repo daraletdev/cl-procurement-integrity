@@ -1,204 +1,148 @@
-[🇨🇱 Versión en español](METHODOLOGY_ES.md)
+[Versión en español](METHODOLOGY_ES.md)
 
-# Argos — Technical Documentation and Methodology
+# Methodology
 
----
+How `cl-procurement-integrity` turns Mercado Público's public data into fragmentation cases, and how far each number can be trusted.
 
-## Project Structure
-
-```
-argos/
-├── scripts/
-│   ├── 00_download_bronze.py      raw data download
-│   ├── 01_process_silver.py       cleaning and normalization
-│   ├── 02_bulk_ingestion.py       load into Neo4j
-│   ├── 03_create_projection.py    GDS projection
-│   └── 04_run_analytics.py        algorithm execution
-├── src/argos/
-│   ├── etl/
-│   │   ├── crawler.py             HTTP client for Mercado Público
-│   │   └── cleaner.py             DataSanitizer — forensic cleaning
-│   └── analytics/
-│       └── risk_engine.py         risk detection engines
-├── notebooks/
-│   ├── 01_eda.ipynb               data exploration
-│   ├── 02_risk_analysis.ipynb     fragmentation analysis
-│   ├── 03_deep_case_investigation.ipynb   automated case investigation
-│   └── 04_visualizaciones.ipynb   charts and report export
-├── docs/
-│   ├── reporte_fraccionamiento_final.md   complete report (generated)
-│   └── fraccionamiento_blindado.csv       complete data (generated)
-├── docker-compose.yml
-└── pyproject.toml
-```
+> Results are statistical indicators based on objective patterns in public data. They are not proof of fraud or collusion, nor a legal determination. Each case requires independent documentary verification. Data source: Dirección ChileCompra.
 
 ---
 
-## Data Pipeline
+## 1. Sources
 
-### Bronze Layer — Raw Data
+| Source | What it gives | Used for |
+|---|---|---|
+| Monthly bulk downloads of purchase orders (`transparenciachc.blob.core.windows.net/oc-da/`) | One row per **order line**, 79–80 columns, since 2018-01 | Every order, amount, buyer unit, supplier and product |
+| Compra Ágil API v2 (`api2.mercadopublico.cl`) | Quotation request: products asked, budget, each supplier's bid | Request-level signals for the cases |
+| Classic API (`api.mercadopublico.cl`) | Order and tender detail | Dossiers |
+| Monthly UTM series (mindicador.cl), versioned in `dbt/seeds/utm_monthly.csv` | CLP value of the UTM per month | Converting amounts to UTM |
 
-`scripts/00_download_bronze.py` downloads monthly ZIP files from the Mercado Público blob storage:
+Bulk files are Windows-1252, `;`-separated, with decimal commas and line breaks inside fields. Months are re-published by ChileCompra, so ingestion compares the ETag and records every extraction in `_extraction.json`.
 
-```
-https://transparenciachc.blob.core.windows.net/oc-da/2025-{month}.zip
-```
+The APIs are used within the official limit of 10,000 requests per day per ticket. The clients keep a persisted budget of 9,000 per day and allow bulk loads only from 22:00 to 07:00 Chile time.
 
-Each file contains the accepted purchase orders for the month in CSV format with `;` separator and `latin-1` encoding.
+## 2. Data model
 
-### Silver Layer — Clean Data
+Bronze is kept as delivered, as text. dbt builds the typed layers on DuckDB:
 
-`src/argos/etl/cleaner.py` applies the following transformations:
+- `silver.orders` (16,892,897) and `silver.order_lines` (45,694,036).
+- **The order key is `ID`, not `Codigo`**: 144 codes belong to two different orders.
+- `gold.fct_purchase_orders`: one row per order, with
+  - `total_amount_clp`;
+  - the UTM of the month the order was sent;
+  - `total_amount_utm`;
+  - the main product, which is the line with the largest net amount.
+- `gold.fct_quotations`: one row per Compra Ágil request, with a `request_key` that identifies identical requests (same products, quantities and units).
 
-- Selection of 17 strategic columns for the graph model.
-- Filtering to valid states: Accepted, Received, In process, Sent to supplier.
-- Normalization of amounts in Chilean format (`1.234.567,89` → `1234567.89`).
-- Elimination of transactions with zero or negative amounts.
-- Text sanitization for Neo4j (quotes, line breaks, semicolons).
-- Normalization of `SupplierCode` — converting floats like `25638.0` to integers `25638` to avoid duplicate nodes in the graph.
+dbt tests check:
 
-### Gold Layer — Neo4j Graph
+- uniqueness and non-nulls;
+- valid dates;
+- positive amounts, with known exceptions documented;
+- that lines add up to the order total.
 
-`scripts/02_bulk_ingestion.py` builds the graph using APOC batch:
+**The cap is measured on the order total with taxes.** On that amount almost no Compra Ágil order exceeds 30 UTM before 12-12-2024 or 100 UTM after it, which indicates it is the amount the platform enforces.
 
-```cypher
-MERGE (u:PurchasingUnit {UnitRut: row.RutUnidadCompra})
-MERGE (p:Supplier {SupplierCode: toString(toInteger(toFloat(row.CodigoProveedor)))})
-MERGE (pr:Product {GenericCategory: row.NombreroductoGenerico})
-MERGE (oc:PurchaseOrder_Item {UniqueCode: row.Codigo + '-' + row.IDItem})
-MERGE (u)-[:ISSUED]->(oc)
-MERGE (oc)-[:AWARDED_TO]->(p)
-MERGE (oc)-[:CLASSIFIED_AS]->(pr)
-```
+## 3. Legal frame
 
-**Uniqueness Constraints:**
-- `PurchasingUnit.UnitRut`
-- `Supplier.SupplierCode`
-- `Product.GenericCategory`
-- `PurchaseOrder_Item.UniqueCode`
+| Period | Compra Ágil cap | Regulation |
+|---|---|---|
+| 2020-01-01 to 2024-12-11 | 30 UTM | Ley 19.886 art. 7; DS 250 art. 13 (no splitting) and art. 10 bis (Compra Ágil) |
+| Since 2024-12-12 | 100 UTM | Ley 19.886 art. 7 para. 2; DS 661 art. 16; Ley 18.575 art. 62 No. 7 |
 
-**Graph Scale (2025):**
+Rules are evaluated by **purchase date**: each order is judged under the cap and regulation in force when it was sent.
 
-| Node | Total |
-|------|-------|
-| PurchaseOrder_Item | 1,649,920 |
-| Product | 66,737 |
-| Supplier | 49,020 |
-| PurchasingUnit | 1,976 |
+The Observatorio ChileCompra recognises three exceptions: planned stages, foreseen partial deliveries and accredited emergencies. They can only be checked in the purchase file, so every case lists them as pending documentary verification.
 
----
+## 4. Main rule
 
-## Detection Methodology
+`rules/fragmentacion-compra-agil-v1.yaml` (30 UTM) and `-v2.yaml` (100 UTM). A case is a run of Compra Ágil orders that meet all of these:
 
-### Operational Definition of Fragmentation
+1. They share buyer unit, supplier and main product.
+2. Each was sent 7 days or less after the previous one.
+3. None was cancelled, and none exceeds the cap.
+4. There are at least 2 orders, and their sum exceeds the cap.
 
-An organization–supplier pair in a given month is considered a fragmentation case when:
+Results: 48,460 cases under v1 and 9,697 under v2.
 
-1. The modality of all orders is `AG` (Agile Purchase).
-2. The number of orders in the month is greater than 1.
-3. The accumulated amount for the month exceeds **1,000 UTM ($66M CLP)** — the threshold above which the law requires a public tender.
+**Score** (0 to 1). The weights are set by judgement, not calibrated:
 
-The 1,000 UTM threshold (not 100 UTM) is deliberate: the analysis looks for cases where the State had a **legal obligation to tender** and did not, not simply cases where Agile Purchase was used.
+| Signal | Weight | Measures |
+|---|---|---|
+| Excess over the cap | 0.25 | How far the sum exceeds the cap (1 at 5× the cap) |
+| Same-day orders | 0.25 | Share of orders sent the same day as another order of the case |
+| Closeness to the cap | 0.25 | Share of orders at 90 % of the cap or more |
+| Identical amounts | 0.15 | Share of orders with the same amount as another |
+| Number of orders | 0.10 | 1 at 10 orders |
 
-### Case Indicators
+**Priority.** A case is a priority when 2 or more of its orders are identical (same products, quantities and line amounts) and were sent the same day, each at 90 % of the cap or more. This gives 682 priority cases under v2 and 3,902 under v1. Priority orders the list; the score only breaks ties.
 
-For each detected pair, the following indicators are calculated from individual orders:
+The criterion came out of the manual review: it was the signal that best separated probable cases from explained ones (`docs/validacion/priorizacion.md`).
 
-| Indicator | Description | Relevance |
-|-----------|-------------|------------|
-| `Pct_Identical_Amount` | % of orders with the exact same amount | Amounts identical to the cent are evidence of batch issuance |
-| `Pct_Identical_Desc` | % of orders with the same description | Same good or service artificially split |
-| `Base_Quote` | Source quote code | A single quote split into N items is the most direct evidence |
-| `Unique_Quotes` | Number of distinct quotes | 1 = a single fragmented purchase |
-| `Mean_Amount / ORDER_LIMIT` | Unit amount as % of the AG limit | Values close to 100% indicate deliberate adjustment |
+## 5. Evidence levels
 
-### Scoring System
+`cpi classify` gives every main-rule case one level and the signals behind it. Levels are checked in this order:
 
-Each case receives between 1 and 3 points across three independent dimensions:
+1. **Visible explanation**: half or more of the orders name patients, matching *paciente*, *pcte* or *ficha*. "Ficha técnica" (a product data sheet) is removed first. Purchases per patient are a usual legitimate reason to buy in parts.
+2. **Strong pattern**: any of these.
+   - Priority (identical orders the same day at the cap).
+   - Identical requests published the same day, each budgeted at the cap. Requests for one unit of each product are excluded, because they are price lists.
+   - Text that names the cap ("100 UTM", "30 UTM") in an order or its request.
+3. **Compatible pattern**: identical orders the same day at any amount, identical orders on different days, or identical requests on any day.
+4. **Insufficient evidence**: none of the above.
 
-**Dimension A — Forensic Evidence:**
-- 3 pts: `Pct_Identical_Amount > 80%` AND `Pct_Identical_Desc > 80%`, or `Unique_Quotes == 1`
-- 2 pts: one of the two criteria exceeds 80%
-- 1 pt: variety in amounts and descriptions
+| Level | v2 | v1 |
+|---|---|---|
+| Strong pattern | 916 | 5,257 |
+| Compatible pattern | 1,650 | 8,497 |
+| Visible explanation | 206 | 909 |
+| Insufficient evidence | 6,925 | 33,797 |
 
-**Dimension B — Chronicity:**
-- 3 pts: the same pair appears in 6 or more months of the year
-- 2 pts: 3 to 5 months
-- 1 pt: 1 to 2 months
+Request signals only exist for cases whose quotations were fetched through the API. That covers 637 of the 938 v2 cases with score ≥ 0.6. The API has no 2024 requests, so v1 relies on order signals only.
 
-Chronicity is heavily weighted because it eliminates the argument of total amount unpredictability. An organization fragmenting the same contract for 7 consecutive months cannot argue it did not anticipate the total would exceed the tender threshold. This follows the Comptroller General's (CGR) ruling in the Municipality of La Cisterna case.
+## 6. Wider rules and screens
 
-**Dimension C — Scale:**
-- 3 pts: multiplier ≥ 50x the threshold
-- 2 pts: 10x–50x
-- 1 pt: <10x
+- **Supplier rule** (`rules/proveedor/`): same unit and supplier, any product, 7 days. It gives 20,771 cases under v2. It is used for coverage against the Observatorio's published cases, not for ranking.
+- **Annual rule** (`rules/anual/`, Directiva 35/2025): same unit, supplier and product class in a calendar year, at least 3 orders in 3 months, sum over 100 UTM. It gives 5,524 cases in 2026.
+- **Bunching** (`cpi report-bunching`): orders per band of 5 % under the cap, compared with the mean of the four bands below. It identifies no orders. It shows whether purchases are sized to the cap, by period and by organisation.
 
-**Final Classification:**
+## 7. Validation
 
-| Level | Score | Criterion |
-|-------|-----------|---------|
-| CRITICAL | ≥ 7 | All dimensions high simultaneously |
-| HIGH | ≥ 6 | Two dimensions with high scores |
-| MEDIUM | ≥ 4 | One strong dimension |
-| LOW | < 4 | Volume exceeds legal threshold — included for completeness |
+| Check | Result | What it means |
+|---|---|---|
+| Sample 1: 50 cases, 5 strata, records and attachments where downloadable | Score ≥ 0.6: 26/30 probable; priority 19/20 | Compares signals; the sample favours strong strata |
+| Sample 2: 20 priority and 20 non-priority with score ≥ 0.6, random, records only | 18/20 (90 %, 95 % CI 70–97 %) vs 15/20 (75 %, 53–89 %) | Priority ranks better than score alone |
+| Evidence levels vs the 80 reviewed cases | Strong 50/54 probable (93 %); compatible 8/11; 7 probable cases rated insufficient | Coherence with the review, not independent accuracy |
+| Observatorio's published fragmentation cases | Main rule places 186 of 271 orders in a case; supplier rule 227 | Misses are orders more than 7 days apart or of different products |
 
----
+**Limits of the review.**
 
-## Known Limitations
+- The verdicts were drafted with an AI assistant from the public records.
+- The author checked 10 of the 40 sample-2 verdicts against the Mercado Público pages (two orders per case) and confirmed all 10. Four reasons were corrected or completed without changing the verdict. The rest remain proposals (`revisor` column).
+- Whoever drafted the verdicts could see each case's stratum.
+- Attachments can only be opened by hand: the portal uses reCAPTCHA and blocks fast access. Sample 2 was read without them.
 
-**On Data:**
-- The `SpecificName` field of orders may be truncated in the original source, affecting the `Pct_Identical_Desc` calculation.
-- `SupplierCode` may appear as an integer or float across different months — corrected in the cleaner, but earlier graph versions may have duplicate nodes.
+The protocol is in `docs/validacion/protocolo-revision.md`.
 
-**On Methodology:**
-- The analysis does not evaluate if the good or service was technically indivisible by nature.
-- It does not consider operational context or formally declared emergencies.
-- Cases classified as LOW may include various legitimate purchases from a regular supplier where the accumulated volume exceeds the threshold without the items being equivalent.
-- Official intent is not determinable through transaction data alone.
+**In progress.** External labels from the Observatorio's alert panel: about 25,000 Compra Ágil orders, each with the public body's response (correction accepted, partly accepted or rejected).
 
-**On Legal Scope:**
-- Findings are statistical indications, not proof of fraud.
-- The determination of illegality corresponds to the Comptroller General or competent prosecutors.
-- The analysis does not cover public tender fraud, irregular direct contracting, or other types of public procurement irregularities.
+## 8. Traceability
 
----
+Each case dossier (`cpi dossier`, JSON and Markdown) contains:
 
-## Legal Framework and References
+- the orders, with links to Mercado Público;
+- the rule, its version and the regulation in force;
+- each signal and its weight;
+- the exceptions pending verification;
+- the case's neighbourhood in the graph;
+- this methodological warning.
 
-**Regulations:**
-- Law 19.886 on Grounds for Administrative Contracts for Supply and Service Provision.
-- DS 250 art. 13 — definition of fragmentation and express prohibition.
-- DS 661 art. 16 (December 2024) — new regulation, reinforcing the prohibition.
+Every report states the command that regenerates it.
 
-**Jurisprudence:**
-- CGR Ruling, Municipality of La Cisterna case — rejected the independent cost center argument when the total exceeds 1,000 UTM in purchases from the same supplier.
+## 9. Known limitations
 
-**Bibliography:**
-- Navarrete Millón, M. (2024). *Fragmentación en compras públicas*. ISBN 978-956-405-179-6. ChileCompra / Pontificia Universidad Católica de Chile. The author, head of Transparency at ChileCompra, defines fragmentation as "the bad practice of subdividing the purchase of a set of goods or services required by a public organization into repetitive processes of lower value with the aim of eluding the use of procurement procedures subject to greater controls and administrative requirements." He also recognizes that automated monitoring is an unresolved need of the system.
-
-**Data Source:**
-- Mercado Público Chile — 2025 purchase order open data.
-- URL: `https://transparenciachc.blob.core.windows.net/oc-da/`
-
----
-
-## Reproducibility
-
-To exactly reproduce the results of this analysis:
-
-```bash
-# Verify that the graph has no duplicate SupplierCode nodes
-# (should return 0 after a clean ingestion)
-MATCH (p1:Supplier), (p2:Supplier)
-WHERE toInteger(toFloat(toString(p1.SupplierCode))) =
-      toInteger(toFloat(toString(p2.SupplierCode)))
-  AND elementId(p1) < elementId(p2)
-RETURN count(*) AS duplicates
-```
-
-```bash
-# Verify graph scale
-MATCH (n) RETURN labels(n)[0] AS Type, count(n) AS Total ORDER BY Total DESC
-```
-
-Notebooks are designed to be run in order: `01_eda` → `02_risk_analysis` → `03_deep_case_investigation` → `04_visualizaciones`. Notebook 04 generates the final files in `docs/`.
+- **Main product.** The main product is the line with the largest amount. A purchase split across different products of the same need is only seen by the supplier rule.
+- **Seven-day window.** It misses splits spread over weeks. Wider windows (14 and 30 days) were tested: they added cases without capturing any more labelled ones.
+- **Microcompra** (`MC`, 2018–2022) has no rule, because its legal basis is not verified.
+- **Single bidder.** One bidder is common in Compra Ágil (53 % of the fetched requests). It is not used as a fragmentation signal.
+- **Names.** Buyer and supplier names appear as ChileCompra publishes them. A pattern in a case is not an accusation against any person or company.

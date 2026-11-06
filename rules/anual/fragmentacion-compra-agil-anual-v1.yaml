@@ -1,0 +1,45 @@
+id: fragmentacion_compra_agil_anual
+version: 1
+vigente_desde: 2025-12-22
+vigente_hasta: null
+umbral_utm: 100
+norma:
+  - "Directiva de Contratación Pública N° 35/2025 de ChileCompra (Res. Exenta 563-B, 22-12-2025)"
+  - "Ley 19.886, art. 7 inc. 2"
+  - "DS 661 de 2024 (Hacienda), art. 16"
+norma_verificada: true
+descripcion: >
+  Compras ágiles de una misma unidad de compra a un mismo proveedor, en un mismo rubro y
+  año calendario, repartidas en varios meses, cuya suma supera el tope de Compra Ágil.
+  La Directiva 35/2025 pide decidir el mecanismo sobre la estimación de las necesidades
+  del año: "si la suma de los requerimientos anuales de un mismo rubro supera las 100
+  UTM, corresponde realizar una licitación pública y no múltiples compras ágiles". La
+  directiva no exige mismo proveedor; la regla sí lo exige para quedarse con la parte
+  más estrecha del criterio, una necesidad recurrente comprada siempre al mismo
+  proveedor. El rubro es la clase de producto de cada línea (código de categoría de
+  Mercado Público, 8 dígitos); la directiva no dice a qué nivel se mide. Cada orden
+  aporta a un rubro la parte de su total con impuestos que corresponde a sus líneas de
+  ese rubro, en UTM del mes de envío. Es un patrón compatible con falta de
+  planificación o con fragmentación; no considera licitaciones o convenios en curso ni
+  necesidades imprevisibles, que requieren verificación documental.
+parametros:
+  tipo_orden: AG
+  agrupar_por: [buyer_unit_code, supplier_code]
+  nivel_rubro: category_code
+  min_ordenes: 3
+  min_meses: 3
+  estados_excluidos: ["Cancelacion solicitada"]
+  # Una orden "en el tope" tiene un total de al menos esta fracción del tope.
+  cercania_al_tope: 0.9
+  # Los casos con al menos esta proporción de órdenes en el tope van a la lista priorizada.
+  proporcion_prioritaria: 0.5
+atenuantes:
+  - id: licitacion_en_curso
+    descripcion: Licitación o convenio del rubro en preparación o en curso durante el año.
+    evaluacion: manual
+  - id: necesidad_imprevisible
+    descripcion: Necesidades que no se podían estimar al inicio del año (emergencias, pacientes).
+    evaluacion: manual
+  - id: proveedor_unico
+    descripcion: Producto de proveedor único, donde la licitación no habría cambiado el proveedor.
+    evaluacion: manual

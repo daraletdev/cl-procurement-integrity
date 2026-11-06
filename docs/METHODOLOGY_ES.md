@@ -1,202 +1,148 @@
-# Argos — Documentación Técnica y Metodología
+[English version](METHODOLOGY.md)
+
+# Metodología
+
+Cómo `cl-procurement-integrity` convierte los datos públicos de Mercado Público en casos de fragmentación, y cuánto se puede confiar en cada cifra.
+
+> Los resultados son indicios estadísticos basados en patrones objetivos de datos públicos. No constituyen prueba de fraude, colusión ni una determinación legal. Cada caso requiere verificación documental independiente. Fuente de los datos: Dirección ChileCompra.
 
 ---
 
-## Estructura del proyecto
+## 1. Fuentes
 
-```
-argos/
-├── scripts/
-│   ├── 00_download_bronze.py      descarga de datos crudos
-│   ├── 01_process_silver.py       limpieza y normalización
-│   ├── 02_bulk_ingestion.py       carga en Neo4j
-│   ├── 03_create_projection.py    proyección GDS
-│   └── 04_run_analytics.py        ejecución de algoritmos
-├── src/argos/
-│   ├── etl/
-│   │   ├── crawler.py             cliente HTTP para Mercado Público
-│   │   └── cleaner.py             DataSanitizer — limpieza forense
-│   └── analytics/
-│       └── risk_engine.py         motores de detección de riesgo
-├── notebooks/
-│   ├── 01_eda.ipynb               exploración de datos
-│   ├── 02_risk_analysis.ipynb     análisis de fraccionamiento
-│   ├── 03_deep_case_investigation.ipynb   investigación automática de casos
-│   └── 04_visualizaciones.ipynb   gráficos y exportación de reportes
-├── docs/
-│   ├── reporte_fraccionamiento_final.md   reporte completo (generado)
-│   └── fraccionamiento_blindado.csv       datos completos (generado)
-├── docker-compose.yml
-└── pyproject.toml
-```
+| Fuente | Qué entrega | Para qué se usa |
+|---|---|---|
+| Descarga masiva mensual de órdenes de compra (`transparenciachc.blob.core.windows.net/oc-da/`) | Una fila por **línea de orden**, 79–80 columnas, desde 2018-01 | Todas las órdenes, montos, unidades de compra, proveedores y productos |
+| API Compra Ágil v2 (`api2.mercadopublico.cl`) | Solicitud de cotización: productos pedidos, presupuesto y la oferta de cada proveedor | Señales de solicitud en los casos |
+| API clásica (`api.mercadopublico.cl`) | Detalle de órdenes y licitaciones | Expedientes |
+| Serie mensual de UTM (mindicador.cl), versionada en `dbt/seeds/utm_monthly.csv` | Valor en pesos de la UTM por mes | Convertir montos a UTM |
 
----
+Los archivos masivos vienen en Windows-1252, separados por `;`, con coma decimal y saltos de línea dentro de los campos. ChileCompra republica meses antiguos, así que la ingesta compara el ETag y registra cada extracción en `_extraction.json`.
 
-## Pipeline de datos
+Las API se usan dentro del límite oficial de 10.000 peticiones diarias por ticket. Los clientes llevan un presupuesto persistido de 9.000 al día y solo permiten cargas masivas entre las 22:00 y las 07:00, hora de Chile.
 
-### Bronze layer — datos crudos
+## 2. Modelo de datos
 
-`scripts/00_download_bronze.py` descarga los archivos ZIP mensuales desde el blob storage de Mercado Público:
+Bronze se guarda tal como llega, como texto. dbt construye las capas tipadas sobre DuckDB:
 
-```
-https://transparenciachc.blob.core.windows.net/oc-da/2025-{mes}.zip
-```
+- `silver.orders` (16.892.897) y `silver.order_lines` (45.694.036).
+- **La clave de la orden es `ID`, no `Codigo`**: 144 códigos corresponden a dos órdenes distintas.
+- `gold.fct_purchase_orders`: una fila por orden, con
+  - `total_amount_clp`;
+  - la UTM del mes de envío;
+  - `total_amount_utm`;
+  - el producto principal, que es la línea de mayor monto neto.
+- `gold.fct_quotations`: una fila por solicitud de Compra Ágil, con un `request_key` que identifica solicitudes idénticas (mismos productos, cantidades y unidades).
 
-Cada archivo contiene las órdenes de compra aceptadas del mes en formato CSV con separador `;` y encoding `latin-1`.
+Los tests de dbt revisan:
 
-### Silver layer — datos limpios
+- unicidad y no nulos;
+- fechas válidas;
+- montos positivos, con las excepciones conocidas documentadas;
+- que las líneas cuadren con el total de la orden.
 
-`src/argos/etl/cleaner.py` aplica las siguientes transformaciones:
+**El tope se mide sobre el total de la orden con impuestos.** Con ese monto casi ninguna orden de Compra Ágil supera las 30 UTM antes del 12-12-2024 ni las 100 UTM después, lo que indica que es el monto que controla la plataforma.
 
-- Selección de 17 columnas estratégicas del modelo de grafos
-- Filtrado a estados válidos: Aceptada, Recepción Conforme, En proceso, Enviada a proveedor
-- Normalización de montos en formato chileno (`1.234.567,89` → `1234567.89`)
-- Eliminación de transacciones con monto cero o negativo
-- Sanitización de texto para Neo4j (comillas, saltos de línea, punto y coma)
-- Normalización de `CodigoProveedor` — conversión de floats como `25638.0` a enteros `25638` para evitar nodos duplicados en el grafo
+## 3. Marco legal
 
-### Gold layer — grafo Neo4j
+| Período | Tope de Compra Ágil | Norma |
+|---|---|---|
+| 01-01-2020 a 11-12-2024 | 30 UTM | Ley 19.886 art. 7; DS 250 art. 13 (prohíbe fragmentar) y art. 10 bis (Compra Ágil) |
+| Desde el 12-12-2024 | 100 UTM | Ley 19.886 art. 7 inc. 2; DS 661 art. 16; Ley 18.575 art. 62 N°7 |
 
-`scripts/02_bulk_ingestion.py` construye el grafo mediante APOC batch:
+Las reglas se evalúan según la **fecha de la compra**: cada orden se mide con el tope y la norma vigentes cuando se envió.
 
-```cypher
-MERGE (u:UnidadCompra {RutUnidadCompra: row.RutUnidadCompra})
-MERGE (p:Proveedor {CodigoProveedor: toString(toInteger(toFloat(row.CodigoProveedor)))})
-MERGE (pr:Producto {CategoriaGenerica: row.NombreroductoGenerico})
-MERGE (oc:OrdenCompra_Item {CodigoUnico: row.Codigo + '-' + row.IDItem})
-MERGE (u)-[:EMITIO]->(oc)
-MERGE (oc)-[:ADJUDICADA_A]->(p)
-MERGE (oc)-[:CLASIFICA_COMO]->(pr)
-```
+El Observatorio ChileCompra reconoce tres excepciones: programación por etapas fundada, entregas parciales previstas y contingencias acreditadas. Solo se pueden revisar en el expediente de la compra, así que todos los casos las listan como pendientes de verificación documental.
 
-**Constraints de unicidad:**
-- `UnidadCompra.RutUnidadCompra`
-- `Proveedor.CodigoProveedor`
-- `Producto.CategoriaGenerica`
-- `OrdenCompra_Item.CodigoUnico`
+## 4. Regla principal
 
-**Escala del grafo (2025):**
+`rules/fragmentacion-compra-agil-v1.yaml` (30 UTM) y `-v2.yaml` (100 UTM). Un caso es una serie de órdenes de Compra Ágil que cumplen todo esto:
 
-| Nodo | Total |
-|------|-------|
-| OrdenCompra_Item | 1,649,920 |
-| Producto | 66,737 |
-| Proveedor | 49,020 |
-| UnidadCompra | 1,976 |
+1. Comparten unidad de compra, proveedor y producto principal.
+2. Cada una se envió 7 días o menos después de la anterior.
+3. Ninguna está cancelada ni supera el tope.
+4. Son al menos 2 órdenes y su suma supera el tope.
 
----
+Resultado: 48.460 casos con la v1 y 9.697 con la v2.
 
-## Metodología de detección
+**Score** (de 0 a 1). Los pesos son de criterio, no están calibrados:
 
-### Definición operacional de fraccionamiento
+| Señal | Peso | Mide |
+|---|---|---|
+| Exceso sobre el tope | 0,25 | Cuánto supera la suma al tope (1 con 5 veces el tope) |
+| Órdenes el mismo día | 0,25 | Proporción de órdenes enviadas el mismo día que otra del caso |
+| Cercanía al tope | 0,25 | Proporción de órdenes en el 90 % del tope o más |
+| Montos idénticos | 0,15 | Proporción de órdenes con el mismo monto que otra |
+| Cantidad de órdenes | 0,10 | Llega a 1 con 10 órdenes |
 
-Un par organismo–proveedor en un mes dado se considera caso de fraccionamiento cuando:
+**Prioridad.** Un caso es prioritario si 2 o más de sus órdenes son idénticas (productos, cantidades y montos por línea) y se enviaron el mismo día, cada una en el 90 % del tope o más. Hay 682 casos prioritarios con la v2 y 3.902 con la v1. La prioridad ordena la lista; el score solo desempata.
 
-1. La modalidad de todas las órdenes es `AG` (Compra Ágil)
-2. El número de órdenes en el mes es mayor a 1
-3. El monto acumulado del mes supera **1.000 UTM ($66M CLP)** — umbral a partir del cual la ley exige licitación pública
+El criterio salió de la revisión manual: fue la señal que mejor separó los casos probables de los explicados (`docs/validacion/priorizacion.md`).
 
-El umbral de 1.000 UTM (no 100 UTM) es deliberado: el análisis busca casos donde el Estado tenía **obligación legal de licitar** y no lo hizo, no simplemente casos donde se usó la Compra Ágil.
+## 5. Niveles de evidencia
 
-### Indicadores por caso
+`cpi classify` asigna a cada caso de la regla principal un nivel y las señales que lo justifican. Los niveles se revisan en este orden:
 
-Para cada par detectado se calculan los siguientes indicadores a partir de las órdenes individuales:
+1. **Explicación visible**: la mitad o más de las órdenes nombran pacientes (*paciente*, *pcte* o *ficha*). Antes se borra "ficha técnica", la hoja de un producto. Comprar por paciente es una razón habitual y legítima para comprar por partes.
+2. **Patrón fuerte**: cualquiera de estas señales.
+   - Prioridad (órdenes idénticas el mismo día en el tope).
+   - Solicitudes idénticas publicadas el mismo día, cada una con presupuesto en el tope. Se excluyen las que piden una unidad de cada producto, porque son listas de precios.
+   - Texto que nombra el tope ("100 UTM", "30 UTM") en una orden o en su solicitud.
+3. **Patrón compatible**: órdenes idénticas el mismo día con cualquier monto, órdenes idénticas en días distintos o solicitudes idénticas en cualquier día.
+4. **Sin evidencia suficiente**: ninguna de las anteriores.
 
-| Indicador | Descripción | Relevancia |
-|-----------|-------------|------------|
-| `Pct_Monto_Identico` | % de órdenes con el mismo monto exacto | Montos idénticos al peso son evidencia de emisión en lote |
-| `Pct_Desc_Identica` | % de órdenes con la misma descripción | Mismo bien o servicio dividido artificialmente |
-| `Cotizacion_Base` | Código de la cotización de origen | Una sola cotización dividida en N ítems es la evidencia más directa |
-| `Cotizaciones_Unicas` | Número de cotizaciones distintas | 1 = una sola compra fragmentada |
-| `Monto_Medio / LIMITE_ORDEN` | Monto unitario como % del límite AG | Valores cercanos al 100% indican ajuste deliberado |
+| Nivel | v2 | v1 |
+|---|---|---|
+| Patrón fuerte | 916 | 5.257 |
+| Patrón compatible | 1.650 | 8.497 |
+| Explicación visible | 206 | 909 |
+| Sin evidencia suficiente | 6.925 | 33.797 |
 
-### Sistema de puntuación
+Las señales de solicitud solo existen para los casos cuyas cotizaciones se bajaron por la API: 637 de los 938 casos v2 con score ≥ 0,6. La API no tiene las solicitudes de 2024, así que la v1 depende solo de las señales de las órdenes.
 
-Cada caso recibe entre 1 y 3 puntos en tres dimensiones independientes:
+## 6. Reglas amplias y screens
 
-**Dimensión A — Evidencia forense:**
-- 3 pts: `Pct_Monto_Identico > 80%` AND `Pct_Desc_Identica > 80%`, o `Cotizaciones_Unicas == 1`
-- 2 pts: uno de los dos criterios supera 80%
-- 1 pt: variedad en montos y descripciones
+- **Regla por proveedor** (`rules/proveedor/`): misma unidad y proveedor, cualquier producto, 7 días. Da 20.771 casos con la v2. Sirve para medir cobertura contra los casos publicados por el Observatorio, no para ordenar.
+- **Regla anual** (`rules/anual/`, Directiva 35/2025): misma unidad, proveedor y clase de producto en el año calendario, al menos 3 órdenes en 3 meses y suma sobre 100 UTM. Da 5.524 casos en 2026.
+- **Amontonamiento bajo el tope** (`cpi report-bunching`): órdenes por banda de 5 % bajo el tope, comparadas con el promedio de las cuatro bandas anteriores. No identifica órdenes. Muestra si las compras se ajustan al tope, por período y por organismo.
 
-**Dimensión B — Cronicidad:**
-- 3 pts: el mismo par aparece en 6 o más meses del año
-- 2 pts: 3 a 5 meses
-- 1 pt: 1 a 2 meses
+## 7. Validación
 
-La cronicidad tiene peso propio porque elimina el argumento de imprevisibilidad del monto total. Un organismo que fracciona el mismo contrato durante 7 meses consecutivos no puede argumentar que no anticipaba que el total superaría el umbral de licitación. Esto sigue el criterio del dictamen de la Contraloría General de la República en el caso Municipalidad de La Cisterna.
+| Control | Resultado | Qué significa |
+|---|---|---|
+| Muestra 1: 50 casos en 5 estratos, registros y anexos cuando se pudieron bajar | Score ≥ 0,6: 26/30 probables; prioridad 19/20 | Compara señales; la muestra favorece a los estratos fuertes |
+| Muestra 2: 20 prioritarios y 20 no prioritarios con score ≥ 0,6, al azar, solo registros | 18/20 (90 %, IC 95 % 70–97 %) contra 15/20 (75 %, 53–89 %) | La prioridad ordena mejor que el score solo |
+| Niveles de evidencia contra los 80 casos revisados | Fuerte: 50/54 probables (93 %); compatible: 8/11; 7 probables quedan sin evidencia suficiente | Coherencia con la revisión, no acierto independiente |
+| Casos de fragmentación publicados por el Observatorio | La regla principal pone 186 de 271 órdenes en un caso; la regla por proveedor, 227 | Las que faltan están separadas por más de 7 días o son de productos distintos |
 
-**Dimensión C — Escala:**
-- 3 pts: multiplicador ≥ 50x el umbral
-- 2 pts: 10x–50x
-- 1 pt: <10x
+**Límites de la revisión.**
 
-**Clasificación final:**
+- Los veredictos se redactaron con un asistente de IA a partir de los registros públicos.
+- La autora contrastó 10 de los 40 veredictos de la muestra 2 con las páginas de Mercado Público (dos órdenes por caso) y confirmó los 10. Corrigió o completó el motivo de cuatro, sin cambiar el veredicto. Los demás siguen como propuesta (columna `revisor`).
+- Quien redactó los veredictos veía el estrato de cada caso.
+- Los anexos solo se pueden abrir a mano: el portal usa reCAPTCHA y bloquea el acceso rápido. La muestra 2 se leyó sin ellos.
 
-| Nivel | Puntuación | Criterio |
-|-------|-----------|---------|
-| CRÍTICO | ≥ 7 | Todas las dimensiones altas simultáneamente |
-| ALTO | ≥ 6 | Dos dimensiones con puntuación alta |
-| MEDIO | ≥ 4 | Una dimensión fuerte |
-| BAJO | < 4 | Volumen supera el umbral legal — incluidos por completitud |
+El protocolo está en `docs/validacion/protocolo-revision.md`.
 
----
+**En curso.** Etiquetas externas del panel de alertas del Observatorio: unas 25.000 órdenes de Compra Ágil, cada una con la respuesta del organismo (acepta la corrección, la acepta en parte o la rechaza).
 
-## Limitaciones conocidas
+## 8. Trazabilidad
 
-**Sobre los datos:**
-- El campo `NombreEspecifico` de las órdenes puede estar truncado en la fuente original, afectando el cálculo de `Pct_Desc_Identica`
-- `CodigoProveedor` puede venir como entero o float en distintos meses — corregido en el cleaner, pero versiones anteriores del grafo pueden tener nodos duplicados
+El expediente de cada caso (`cpi dossier`, en JSON y Markdown) trae:
 
-**Sobre la metodología:**
-- El análisis no evalúa si el bien o servicio era técnicamente indivisible por su naturaleza
-- No considera contexto operacional ni urgencias formalmente declaradas
-- Los casos clasificados como BAJO pueden incluir compras diversas legítimas a un proveedor habitual donde el volumen acumulado supera el umbral sin que los ítems sean equivalentes
-- La intención del funcionario no es determinable con datos de transacciones
+- las órdenes, con enlaces a Mercado Público;
+- la regla, su versión y la norma vigente;
+- cada señal y su peso;
+- las excepciones pendientes de verificación;
+- el vecindario del caso en el grafo;
+- esta advertencia metodológica.
 
-**Sobre el alcance legal:**
-- Los hallazgos son indicios estadísticos, no prueba de fraude
-- La determinación de ilegalidad corresponde a la Contraloría General de la República o a las fiscalías competentes
-- El análisis no cubre fraude en licitaciones públicas, trato directo irregular, ni otros tipos de irregularidades en compras públicas
+Cada informe indica el comando que lo regenera.
 
----
+## 9. Límites conocidos
 
-## Marco legal y referencias
-
-**Normativa:**
-- Ley 19.886 de Bases sobre Contratos Administrativos de Suministro y Prestación de Servicios
-- DS 250 art. 13 — definición de fragmentación y prohibición expresa
-- DS 661 art. 16 (diciembre 2024) — nuevo reglamento, refuerza la prohibición
-
-**Jurisprudencia:**
-- Dictamen CGR, caso Municipalidad de La Cisterna — rechazó el argumento de centros de costo independientes cuando el total supera 1.000 UTM en compras al mismo proveedor
-
-**Bibliografía:**
-- Navarrete Millón, M. (2024). *Fragmentación en compras públicas*. ISBN 978-956-405-179-6. ChileCompra / Pontificia Universidad Católica de Chile. El autor, encargado de Transparencia de ChileCompra, define fragmentación como "la mala práctica de subdividir la compra de un conjunto de bienes o servicios requeridos por un organismo público en procesos repetitivos de menor cuantía con el objeto de eludir el uso de procedimientos de contratación que están sujetos a mayores controles y exigencias administrativas". Reconoce además que el monitoreo automatizado es una necesidad no resuelta del sistema.
-
-**Fuente de datos:**
-- Mercado Público Chile — datos abiertos de órdenes de compra 2025
-- URL: `https://transparenciachc.blob.core.windows.net/oc-da/`
-
----
-
-## Reproducibilidad
-
-Para reproducir exactamente los resultados de este análisis:
-
-```bash
-# Verificar que el grafo no tiene nodos duplicados de CodigoProveedor
-# (debería retornar 0 tras una ingesta limpia)
-MATCH (p1:Proveedor), (p2:Proveedor)
-WHERE toInteger(toFloat(toString(p1.CodigoProveedor))) =
-      toInteger(toFloat(toString(p2.CodigoProveedor)))
-  AND elementId(p1) < elementId(p2)
-RETURN count(*) AS duplicados
-```
-
-```bash
-# Verificar escala del grafo
-MATCH (n) RETURN labels(n)[0] AS Tipo, count(n) AS Total ORDER BY Total DESC
-```
-
-Los notebooks están diseñados para ejecutarse en orden: `01_eda` → `02_risk_analysis` → `03_deep_case_investigation` → `04_visualizaciones`. El notebook 04 genera los archivos finales en `docs/`.
+- **Producto principal.** Es la línea de mayor monto. Una compra dividida en productos distintos de una misma necesidad solo la ve la regla por proveedor.
+- **Ventana de 7 días.** No capta divisiones repartidas en semanas. Se probaron ventanas de 14 y 30 días: agregaron casos sin capturar ninguno etiquetado más.
+- **Microcompra** (`MC`, 2018–2022) no tiene regla, porque su base legal no está verificada.
+- **Un solo oferente.** Es lo común en Compra Ágil (53 % de las solicitudes consultadas). No se usa como señal de fragmentación.
+- **Nombres.** Los nombres de compradores y proveedores aparecen como los publica ChileCompra. Un patrón en un caso no es una acusación contra ninguna persona ni empresa.
