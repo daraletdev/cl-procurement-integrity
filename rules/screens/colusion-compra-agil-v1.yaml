@@ -1,0 +1,43 @@
+id: colusion_compra_agil
+version: 1
+vigente_desde: 2025-01-01
+norma:
+  - "DL 211 de 1973, art. 3 letra a) (acuerdos que afectan el resultado de procesos de contratación pública)"
+  - "DS 661 de 2024 (Hacienda), Compra Ágil: si no se elige el menor precio, debe fundamentarse en la orden"
+norma_verificada: false
+descripcion: >
+  Screens sobre las cotizaciones de Compra Ágil de las unidades de compra de la línea
+  base, donde se consultaron todas las cotizaciones que terminaron en una orden y no
+  solo las de casos ya marcados. Cada screen describe un patrón compatible con
+  coordinación entre proveedores o con una selección que requiere fundamento. Ninguno
+  acredita un acuerdo: competidores legítimos producen los mismos patrones.
+linea_base:
+  unidades_de_compra: ["1796", "6122", "2545", "777304", "812030"]
+screens:
+  cotizaciones_de_relleno:
+    descripcion: >
+      Un proveedor cotiza muchas veces junto a otro que casi siempre gana, y no gana
+      nunca. La probabilidad de no ganar ninguna se calcula como si cada oferente
+      tuviera la misma opción en cada proceso.
+    min_coincidencias: 10
+    min_participacion_ganador: 0.8
+    max_probabilidad_azar: 0.01
+  rotacion_de_ganadores:
+    descripcion: >
+      Dos proveedores que cotizan juntos se reparten casi todos esos procesos y se
+      alternan como ganador más seguido de lo esperable según cuánto gana cada uno.
+    min_coincidencias: 10
+    min_participacion_conjunta: 0.9
+    min_participacion_menor: 0.3
+    min_exceso_alternancia: 0.2
+  ofertas_cercanas:
+    descripcion: >
+      Proceso con tres o más oferentes cuyas ofertas casi no difieren entre sí
+      (coeficiente de variación bajo).
+    min_oferentes: 3
+    max_coeficiente_variacion: 0.01
+  menor_precio_no_elegido:
+    descripcion: >
+      Proceso con dos o más oferentes donde la oferta elegida supera a la menor. La
+      norma lo permite si se fundamenta en la orden; el fundamento no está en los datos.
+    min_sobreprecio: 0.05

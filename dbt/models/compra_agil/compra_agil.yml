@@ -1,0 +1,51 @@
+# Models over the Compra Ágil API. `cpi build` leaves this folder out until
+# `cpi fetch-quotations` has stored at least one response.
+models:
+  - name: stg_compra_agil__details
+    description: Latest stored API response per quotation code.
+    columns:
+      - name: quotation_code
+        data_tests: [unique, not_null]
+
+  - name: quotations
+    description: One row per Compra Ágil quotation process.
+    columns:
+      - name: quotation_code
+        data_tests: [unique, not_null]
+      - name: published_at
+        data_tests: [not_null]
+      - name: order_id
+        description: Order issued from the quotation, when there is one.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('orders')
+                field: order_id
+              config:
+                severity: warn
+
+  - name: quotation_bids
+    description: One row per supplier quote.
+    columns:
+      - name: bid_id
+        data_tests: [unique, not_null]
+      - name: quotation_code
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('quotations')
+                field: quotation_code
+
+  - name: fct_quotations
+    description: Quotation process with time open, budget in UTM and number of bidders.
+    columns:
+      - name: quotation_code
+        data_tests: [unique, not_null]
+
+  - name: fct_quotation_bids
+    description: One row per supplier and quotation process, with the buyer unit of its order.
+    columns:
+      - name: supplier_bid_key
+        description: Quotation code and supplier code.
+        data_tests: [unique, not_null]
